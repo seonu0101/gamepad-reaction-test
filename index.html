@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gamepad Reaction Test</title>
+<style>
+  :root { --blue:#2b87d1; --red:#ce2636; --green:#4bdb6a; --ink:#fff; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; font-family:system-ui,"Segoe UI","Malgun Gothic",sans-serif; color:var(--ink); background:#1b1f24; }
+  #stage { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+           text-align:center; padding:16px; user-select:none; cursor:pointer; background:var(--blue); }
+  #stage.wait  { background:var(--red); }
+  #stage.go    { background:var(--green); }
+  #stage.early, #stage.result, #stage.done { background:var(--blue); }
+  #icon { font-size:clamp(48px,10vw,96px); line-height:1; margin-bottom:16px; }
+  #title { font-size:clamp(36px,7vw,80px); font-weight:700; margin:0 0 12px; }
+  #sub { font-size:clamp(16px,2.4vw,24px); opacity:.9; margin:0; white-space:pre-line; }
+  #hud { position:fixed; top:12px; left:12px; right:12px; display:flex; justify-content:space-between; gap:12px;
+         font-size:14px; pointer-events:none; }
+  #hud span { background:rgba(0,0,0,.25); padding:6px 10px; border-radius:6px; }
+  #history { position:fixed; bottom:12px; left:12px; right:12px; display:flex; flex-wrap:wrap; gap:8px; justify-content:center; font-size:15px; }
+  #history span { background:rgba(0,0,0,.25); padding:6px 10px; border-radius:6px; }
+  #history span.best { outline:2px solid #fff; }
+  #settings { position:fixed; top:48px; right:12px; background:rgba(0,0,0,.3); border-radius:8px; padding:8px 12px; font-size:14px; }
+  #settings label { display:flex; align-items:center; gap:6px; margin:2px 0; cursor:pointer; }
+  #settings select { font:inherit; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="icon">🎮</div>
+  <h1 id="title">반응속도 테스트</h1>
+  <p id="sub">컨트롤러를 연결하고 아무 버튼이나 눌러 시작하세요.</p>
+</div>
+<div id="hud"><span id="pad">컨트롤러 없음</span><span id="round"></span></div>
+<div id="settings" onclick="event.stopPropagation()">
+  <label>시도 횟수
+    <select id="trials"><option>3</option><option selected>5</option><option>10</option><option>20</option></select>
+  </label>
+  <label><input type="checkbox" id="rumble" checked> 진동 피드백</label>
+  <label><input type="checkbox" id="kbd"> 키보드/마우스도 허용</label>
+</div>
+<div id="history"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const stage = $('stage'), icon = $('icon'), title = $('title'), sub = $('sub');
+  const TRIGGER_THRESHOLD = 0.5;      // analog triggers count as pressed past this
+  const MIN_DELAY = 2000, MAX_DELAY = 5000;
+
+  let state = 'idle';   // idle | wait | go | early | result | done
+  let goAt = 0;         // ms timestamp of first frame showing green
+  let goTimer = 0;
+  let pendingGo = false;
+  let results = [];
+  let prevPressed = new Map(); // gamepad index -> bool[]
+  let needRelease = false;     // require all buttons released before a press counts
+
+  const trialCount = () => +$('trials').value;
+
+  function show(cls, ic, t, s) {
+    stage.className = cls; icon.textContent = ic; title.textContent = t; sub.textContent = s;
+  }
+
+  function renderHistory() {
+    const h = $('history'); h.innerHTML = '';
+    if (!results.length) return;
+    const best = Math.min(...results);
+    results.forEach((r, i) => {
+      const el = document.createElement('span');
+      el.textContent = `${i + 1}: ${r.toFixed(0)} ms`;
+      if (r === best && results.length > 1) el.className = 'best';
+      h.appendChild(el);
+    });
+  }
+
+  function renderRound() {
+    $('round').textContent = state === 'idle' ? '' : `${Math.min(results.length + (state === 'result' || state === 'done' ? 0 : 1), trialCount())} / ${trialCount()}`;
+  }
+
+  function startWait() {
+    state = 'wait';
+    show('wait', '…', '초록색을 기다리세요', '화면이 초록색으로 바뀌면 바로 누르세요.');
+    renderRound();
+    clearTimeout(goTimer);
+    goTimer = setTimeout(() => {
+      if (state !== 'wait') return;
+      state = 'go';
+      show('go', '⚡', '누르세요!', '');
+      pendingGo = true; // goAt is set on the next animation frame (≈ when green is actually painted)
+    }, MIN_DELAY + Math.random() * (MAX_DELAY - MIN_DELAY));
+  }
+
+  function rumble(pads, ms, strong) {
+    if (!$('rumble').checked) return;
+    for (const gp of pads) {
+      const act = gp && gp.vibrationActuator;
+      if (act && act.playEffect) {
+        act.playEffect('dual-rumble', { duration: ms, strongMagnitude: strong, weakMagnitude: strong }).catch(() => {});
+      }
+    }
+  }
+
+  // t = timestamp of the press (ms, performance.now() clock)
+  function onPress(t, pad) {
+    switch (state) {
+      case 'idle':
+      case 'result':
+      case 'early':
+        startWait();
+        break;
+      case 'wait':
+        clearTimeout(goTimer);
+        state = 'early';
+        show('early', '⚠', '너무 빨라요!', '버튼을 눌러 다시 시도하세요.');
+        rumble(pad ? [pad] : [], 300, 1.0);
+        break;
+      case 'go': {
+        if (pendingGo) { // pressed before green was even painted: treat as early
+          pendingGo = false; state = 'early';
+          show('early', '⚠', '너무 빨라요!', '버튼을 눌러 다시 시도하세요.');
+          break;
+        }
+        const ms = Math.max(0, t - goAt);
+        results.push(ms);
+        renderHistory();
+        rumble(pad ? [pad] : [], 80, 0.4);
+        if (results.length >= trialCount()) {
+          state = 'done';
+          const avg = results.reduce((a, b) => a + b, 0) / results.length;
+          const best = Math.min(...results);
+          show('done', '🏁', `평균 ${avg.toFixed(0)} ms`,
+               `최고 ${best.toFixed(0)} ms · ${results.length}회\n버튼을 눌러 처음부터 다시 하기`);
+        } else {
+          state = 'result';
+          show('result', '⏱', `${ms.toFixed(0)} ms`, '버튼을 눌러 계속하세요.');
+        }
+        renderRound();
+        break;
+      }
+      case 'done':
+        results = []; renderHistory();
+        startWait();
+        break;
+    }
+  }
+
+  function isPressed(b) {
+    return b.pressed || b.value > TRIGGER_THRESHOLD;
+  }
+
+  function poll(frameTime) {
+    if (pendingGo) { goAt = frameTime; pendingGo = false; }
+
+    const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+    $('pad').textContent = pads.length ? `🎮 ${pads[0].id.replace(/\s*\(.*\)\s*$/, '') || 'Gamepad'}` : '컨트롤러 없음 — 연결 후 버튼을 한 번 누르세요';
+
+    let anyHeld = false;
+    for (const gp of pads) {
+      const prev = prevPressed.get(gp.index) || [];
+      const now = gp.buttons.map(isPressed);
+      for (let i = 0; i < now.length; i++) {
+        if (now[i]) anyHeld = true;
+        if (now[i] && !prev[i] && !needRelease) {
+          // gp.timestamp is when the browser received this input report (same clock as
+          // performance.now()); using it removes up to one frame of polling delay.
+          const t = gp.timestamp && gp.timestamp <= performance.now() ? gp.timestamp : performance.now();
+          needRelease = true;
+          onPress(t, gp);
+        }
+      }
+      prevPressed.set(gp.index, now);
+    }
+    if (!anyHeld) needRelease = false;
+
+    requestAnimationFrame(poll);
+  }
+
+  // Optional keyboard / mouse fallback
+  function kbdAllowed() { return $('kbd').checked; }
+  window.addEventListener('keydown', e => {
+    if (e.repeat || !kbdAllowed()) return;
+    if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onPress(e.timeStamp, null); }
+  });
+  stage.addEventListener('pointerdown', e => { if (kbdAllowed()) onPress(e.timeStamp, null); });
+
+  window.addEventListener('gamepadconnected', e => { prevPressed.set(e.gamepad.index, e.gamepad.buttons.map(isPressed)); });
+  window.addEventListener('gamepaddisconnected', e => { prevPressed.delete(e.gamepad.index); });
+
+  requestAnimationFrame(poll);
+})();
+</script>
+</body>
+</html>
