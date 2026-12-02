@@ -2,6 +2,9 @@
 
 게임패드(컨트롤러)로 반응속도를 테스트하는 도구 두 가지.
 
+- **바로 테스트:** https://seonu0101.github.io/gamepad-reaction-test/
+- **유저스크립트 설치 (Tampermonkey 필요):** https://github.com/seonu0101/gamepad-reaction-test/raw/main/humanbenchmark-gamepad.user.js
+
 ## 1. `humanbenchmark-gamepad.user.js` — humanbenchmark용 유저스크립트
 
 [humanbenchmark.com/tests/reactiontime](https://humanbenchmark.com/tests/reactiontime)을 컨트롤러로 진행할 수 있게 해 줍니다.
